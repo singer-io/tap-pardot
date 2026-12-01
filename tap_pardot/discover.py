@@ -121,7 +121,6 @@ def _prune_inaccessible_children(schemas):
 
 
 def discover(client):
-    LOGGER.info("Starting discovery mode")
     raw_schemas = _load_schemas(client)
 
     _apply_access_checks(client, raw_schemas)

@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.2.0
+  * Support the Salesforce OAuth client credentials flow via `client_id`, `client_secret`, `pardot_business_unit_id` and `instance_url` [#59](https://github.com/singer-io/tap-pardot/pull/59)
+
 
 ## 2.1.0
   * Exclude unauthorized (403) streams from the discovery catalog [#57](https://github.com/singer-io/tap-pardot/pull/57)
