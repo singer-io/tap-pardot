@@ -229,10 +229,11 @@ class Client:
                 "and that the client credentials flow is enabled for the connected app."
             )
 
-        self.creds['access_token'] = response.json()["access_token"]
+        self.creds["access_token"] = response.json()["access_token"]
         LOGGER.info("OAuth2 login successful using client_credentials flow")
 
     def _login_with_refresh_token(self):
+        LOGGER.info("Attempting login via OAuth2 refresh_token flow")
         header_token = b64encode((self.creds["client_id"] + ":" + self.creds["client_secret"]).encode('utf-8'))
         response = requests.post(
             REFRESH_URL,
@@ -253,7 +254,8 @@ class Client:
                 "Verify that refresh_token, client_id, and client_secret are valid."
             )
 
-        self.creds['access_token'] = response.json()["access_token"]
+        self.creds["access_token"] = response.json()["access_token"]
+        LOGGER.info("OAuth2 login successful using refresh_token flow")
 
 
     @backoff.on_exception(
