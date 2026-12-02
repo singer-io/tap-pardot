@@ -9,6 +9,8 @@ from tap_pardot.client import (
     Pardot401Error,
     Pardot89Error,
     AuthCredsMissingError,
+    InvalidInstanceUrlError,
+    PardotOAuthError,
     PardotException,
     is_not_retryable_pardot_exception,
 )
@@ -239,6 +241,231 @@ class TestClientRefreshCredentials(unittest.TestCase):
             with self.assertRaises(Exception) as ctx:
                 client.refresh_credentials()
             self.assertIn("OAuth token refresh failed with status 401", str(ctx.exception))
+
+
+class TestClientCredentialsFlow(unittest.TestCase):
+    """Test the OAuth client credentials flow."""
+
+    CREDS = {
+        "client_id": "test_client_id",
+        "client_secret": "test_client_secret",
+        "pardot_business_unit_id": "test_bu_id",
+        "instance_url": "https://acme.my.salesforce.com",
+    }
+
+    def _client(self, creds):
+        with patch.object(Client, "__init__", lambda self, c: None):
+            client = Client(None)
+            client.creds = dict(creds)
+            client.api_version = "4"
+            client.api_key = None
+            return client
+
+    @patch("tap_pardot.client.Client.refresh_credentials")
+    def test_init_with_client_credentials(self, mock_refresh):
+        """Client initializes via OAuth when only client credentials are configured."""
+        client = Client(dict(self.CREDS))
+
+        mock_refresh.assert_called_once()
+        self.assertTrue(client.has_oauth_values())
+        self.assertTrue(client.has_client_credentials_oauth_values())
+        self.assertFalse(client.has_refresh_token_oauth_values())
+
+    def test_client_credentials_requires_instance_url(self):
+        """Without instance_url (or refresh_token) the OAuth config is incomplete."""
+        creds = {k: v for k, v in self.CREDS.items() if k != "instance_url"}
+        with self.assertRaises(AuthCredsMissingError):
+            Client(creds)
+
+    def test_client_credentials_takes_precedence(self):
+        """When instance_url is present the client credentials flow is used, even with a refresh_token."""
+        client = self._client({**self.CREDS, "refresh_token": "rt"})
+
+        self.assertTrue(client.has_client_credentials_oauth_values())
+        self.assertTrue(client.has_refresh_token_oauth_values())
+
+    @patch("tap_pardot.client.requests.post")
+    def test_client_credentials_used_when_refresh_token_also_set(self, mock_post):
+        """With both configured, the token comes from the My Domain client credentials endpoint."""
+        mock_post.return_value = MockResponse(200, json_data={"access_token": "cc_access_token"})
+        client = self._client({**self.CREDS, "refresh_token": "rt"})
+
+        client.refresh_credentials()
+
+        mock_post.assert_called_once()
+        self.assertEqual(mock_post.call_args[0][0], "https://acme.my.salesforce.com/services/oauth2/token")
+        self.assertEqual(mock_post.call_args[1]["data"]["grant_type"], "client_credentials")
+        self.assertFalse(client.client_credentials_disabled)
+
+    @patch("tap_pardot.client.requests.post")
+    def test_falls_back_to_refresh_token(self, mock_post):
+        """A failed client credentials login falls back to the refresh token flow and stays there."""
+        mock_post.side_effect = [
+            MockResponse(400),
+            MockResponse(200, json_data={"access_token": "rt_access_token"}),
+            MockResponse(200, json_data={"access_token": "rt_access_token_2"}),
+        ]
+        client = self._client({**self.CREDS, "refresh_token": "rt"})
+
+        client.refresh_credentials()
+
+        self.assertEqual(client.creds["access_token"], "rt_access_token")
+        self.assertTrue(client.client_credentials_disabled)
+        self.assertFalse(client.has_client_credentials_oauth_values())
+        urls = [c[0][0] for c in mock_post.call_args_list]
+        self.assertEqual(urls, [
+            "https://acme.my.salesforce.com/services/oauth2/token",
+            "https://login.salesforce.com/services/oauth2/token",
+        ])
+
+        # Later re-auths (e.g. after a 401) go straight to the refresh token flow
+        client.refresh_credentials()
+        self.assertEqual(mock_post.call_args[0][0], "https://login.salesforce.com/services/oauth2/token")
+        self.assertEqual(client.creds["access_token"], "rt_access_token_2")
+
+    @patch("tap_pardot.client.requests.post")
+    def test_fallback_failure_raises(self, mock_post):
+        """If both flows fail the error says so."""
+        mock_post.side_effect = [MockResponse(400), MockResponse(401)]
+        client = self._client({**self.CREDS, "refresh_token": "rt"})
+
+        with self.assertRaises(PardotOAuthError) as ctx:
+            client.refresh_credentials()
+        self.assertIn("refresh_token fallback also failed", str(ctx.exception))
+        self.assertIn("OAuth token refresh failed with status 401", str(ctx.exception))
+
+    @patch("tap_pardot.client.requests.post")
+    def test_no_fallback_without_refresh_token(self, mock_post):
+        """Without a refresh_token a client credentials failure is raised directly."""
+        mock_post.return_value = MockResponse(400)
+        client = self._client(self.CREDS)
+
+        with self.assertRaises(PardotOAuthError) as ctx:
+            client.refresh_credentials()
+        self.assertIn("client credentials token request failed with status 400", str(ctx.exception))
+        mock_post.assert_called_once()
+
+    @patch("tap_pardot.client.requests.post")
+    def test_no_fallback_on_connection_error(self, mock_post):
+        """Only HTTP error responses trigger the fallback, not connection errors."""
+        mock_post.side_effect = requests.ConnectionError("boom")
+        client = self._client({**self.CREDS, "refresh_token": "rt"})
+
+        with self.assertRaises(requests.ConnectionError):
+            client.refresh_credentials()
+        mock_post.assert_called_once()
+        self.assertFalse(client.client_credentials_disabled)
+
+    @patch("tap_pardot.client.requests.post")
+    def test_client_credentials_token_request(self, mock_post):
+        """Token is requested from the My Domain endpoint with grant_type=client_credentials."""
+        mock_post.return_value = MockResponse(200, json_data={"access_token": "cc_access_token"})
+        client = self._client(self.CREDS)
+
+        client.refresh_credentials()
+
+        self.assertEqual(client.creds["access_token"], "cc_access_token")
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], "https://acme.my.salesforce.com/services/oauth2/token")
+        self.assertEqual(kwargs["data"], {
+            "grant_type": "client_credentials",
+            "client_id": "test_client_id",
+            "client_secret": "test_client_secret",
+        })
+        self.assertNotIn("Authorization", kwargs["headers"])
+
+    @patch("tap_pardot.client.requests.post")
+    def test_refresh_token_request_unchanged(self, mock_post):
+        """The refresh token flow still uses login.salesforce.com with basic auth."""
+        mock_post.return_value = MockResponse(200, json_data={"access_token": "rt_access_token"})
+        creds = {k: v for k, v in self.CREDS.items() if k != "instance_url"}
+        client = self._client({**creds, "refresh_token": "rt"})
+
+        client.refresh_credentials()
+
+        args, kwargs = mock_post.call_args
+        self.assertEqual(args[0], "https://login.salesforce.com/services/oauth2/token")
+        self.assertEqual(kwargs["data"], {"grant_type": "refresh_token", "refresh_token": "rt"})
+        self.assertTrue(kwargs["headers"]["Authorization"].startswith("Basic "))
+
+    @patch("tap_pardot.client.requests.post")
+    def test_client_credentials_error(self, mock_post):
+        """A failed client credentials token request raises a descriptive error."""
+        mock_post.return_value = MockResponse(400)
+        client = self._client(self.CREDS)
+
+        with self.assertRaises(Exception) as ctx:
+            client.refresh_credentials()
+        self.assertIn("client credentials token request failed with status 400", str(ctx.exception))
+
+    def test_normalize_instance_url(self):
+        """instance_url gets an https:// prefix and loses trailing slashes."""
+        expected = "https://acme.my.salesforce.com"
+        for value in [
+            "acme.my.salesforce.com",
+            " acme.my.salesforce.com/ ",
+            "https://acme.my.salesforce.com",
+            "https://acme.my.salesforce.com/",
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(Client._normalize_instance_url(value), expected)
+
+    def test_normalize_instance_url_allows_salesforce_mil(self):
+        """Government cloud domains under salesforce.mil are accepted."""
+        self.assertEqual(
+            Client._normalize_instance_url("https://acme.my.salesforce.mil/"),
+            "https://acme.my.salesforce.mil",
+        )
+
+    def test_normalize_instance_url_rejects_http(self):
+        """Plain HTTP instance URLs are rejected."""
+        with self.assertRaises(InvalidInstanceUrlError):
+            Client._normalize_instance_url("http://acme.my.salesforce.com")
+
+    def test_normalize_instance_url_rejects_non_salesforce_hosts(self):
+        """Hosts outside salesforce.com / salesforce.mil are rejected, including userinfo tricks."""
+        for value in [
+            "https://evil.example",
+            "https://salesforce.com@evil.example",
+            "https://acme.my.salesforce.com.evil.example",
+            "https://evilsalesforce.com",
+        ]:
+            with self.subTest(value=value):
+                with self.assertRaises(InvalidInstanceUrlError):
+                    Client._normalize_instance_url(value)
+
+    @patch("tap_pardot.client.Client.refresh_credentials")
+    def test_init_normalizes_instance_url(self, mock_refresh):
+        """Client stores the normalized instance_url at init."""
+        client = Client({**self.CREDS, "instance_url": "acme.my.salesforce.com/"})
+        self.assertEqual(client.creds["instance_url"], "https://acme.my.salesforce.com")
+
+    @patch("tap_pardot.client.Client.refresh_credentials")
+    def test_init_invalid_instance_url_raises(self, mock_refresh):
+        """An invalid instance_url fails at init, before any token request."""
+        with self.assertRaises(InvalidInstanceUrlError):
+            Client({**self.CREDS, "instance_url": "https://evil.example"})
+        mock_refresh.assert_not_called()
+
+    def test_auth_header_uses_bearer_token(self):
+        """Requests use the bearer token and business unit header."""
+        client = self._client({**self.CREDS, "access_token": "cc_access_token"})
+
+        self.assertEqual(client._get_auth_header(), {
+            "Authorization": "Bearer cc_access_token",
+            "Pardot-Business-Unit-Id": "test_bu_id",
+        })
+
+    @patch("tap_pardot.client.requests.request")
+    def test_401_requests_new_token(self, mock_request):
+        """A 401 re-requests a client credentials token."""
+        mock_request.return_value = MockResponse(401, json_data={})
+        client = self._client({**self.CREDS, "access_token": "expired"})
+
+        with patch.object(client, "refresh_credentials") as mock_refresh:
+            with self.assertRaises(Pardot401Error):
+                client._make_request("get", "https://pi.pardot.com/api/prospect/version/{}/do/query")
+            self.assertEqual(mock_refresh.call_count, 3)
 
 
 class TestClientMakeRequest(unittest.TestCase):
